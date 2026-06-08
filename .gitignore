@@ -1,0 +1,24 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# MetaTrader compiled files
+*.ex5
+*.ex4
+
+# Log files
+logs/*.csv
+logs/*.log
+
+# Backtest reports
+backtest/*.html
+backtest/*.xml
+
+# VS Code
+.vscode/
+
+# Temporary files
+*.tmp
+*.bak
+*~
