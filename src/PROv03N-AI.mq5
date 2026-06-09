@@ -1,6 +1,6 @@
 //+------------------------------------------------------------------+
 //| PROv03N-AI Expert Advisor                                        |
-//| Version: AI-Improved from PRDv03N                                |
+//| Version: v3.21 — Duplicate Order Prevention                      |
 //| Improvements:                                                    |
 //|   1. Magic Number support                                        |
 //|   2. Correct GetLastPrice / GetLastLot (sort by open time)       |
@@ -14,10 +14,13 @@
 //|  10. Log filename uses safe date format (YYYYMMDD)               |
 //|  11. CanOpenTrade() uses millisecond-based cooldown              |
 //|  12. GetLocalHour() renamed from GetThaiHour()                   |
+//|  13. [v3.21] OneOrderPerBar gate — at most 1 order per bar/dir  |
+//|  14. [v3.21] MarkOrderPlaced() only after trade success          |
+//|  15. [v3.21] CanOpenOnThisBar() prevents same-bar duplicates     |
 //+------------------------------------------------------------------+
 #property strict
 #property copyright "PROv03N-AI"
-#property version   "3.10"
+#property version   "3.21"
 #property description "Grid + Recovery + Trailing/Lock Profit EA (AI-Improved)"
 
 #include <Trade/Trade.mqh>
@@ -76,6 +79,7 @@ input double MaxDrawdownPercent = 30.0;      // Maximum allowed drawdown (%)
 
 // --- Trade Cooldown ---
 input int    TradeCooldownMs   = 500;        // Minimum ms between trades (anti-duplicate)
+input bool   OneOrderPerBar    = true;       // Allow only 1 new order per bar (prevents duplicates)
 
 //===== CONSTANTS (disabled individual SL/TP, use basket management instead) =====
 const int StopLossPips   = 0;
@@ -90,6 +94,10 @@ int      ADX_Handle = INVALID_HANDLE;
 int      MA_Handle  = INVALID_HANDLE;
 
 ulong    LastTradeTickCount = 0;
+
+// [FIX v3.21] One-order-per-bar tracking to prevent duplicate orders
+datetime lastBuyBarTime  = 0;
+datetime lastSellBarTime = 0;
 
 int      logFileHandle      = INVALID_HANDLE;
 int      logFileHandleEvent = INVALID_HANDLE;
@@ -393,13 +401,43 @@ bool DeleteFirstPendingIfOutsideGrid(double gridStep)
 //+------------------------------------------------------------------+
 //| [FIX #11] TRADE COOLDOWN (millisecond-based)                     |
 //+------------------------------------------------------------------+
+// [FIX v3.21] Timestamp now updated ONLY after successful trade
+// Plus optional OneOrderPerBar gate to prevent duplicates
 bool CanOpenTrade()
 {
    ulong now = GetTickCount64();
    if((long)(now - LastTradeTickCount) < (ulong)TradeCooldownMs)
       return false;
-   LastTradeTickCount = now;
+   // OneOrderPerBar gate is checked per-direction in MarkOrderPlaced()
    return true;
+}
+
+// [FIX v3.21] Called AFTER trade.Buy()/Sell() succeeds
+void MarkOrderPlaced(ENUM_POSITION_TYPE type)
+{
+   LastTradeTickCount = GetTickCount64();
+
+   datetime currentBar = iTime(_Symbol, _Period, 0);
+   if(currentBar <= 0) currentBar = TimeCurrent();
+
+   if(type == POSITION_TYPE_BUY)
+      lastBuyBarTime = currentBar;
+   else
+      lastSellBarTime = currentBar;
+}
+
+// [FIX v3.21] Gate: allow at most 1 new order per bar per direction
+bool CanOpenOnThisBar(ENUM_POSITION_TYPE type)
+{
+   if(!OneOrderPerBar) return true;
+
+   datetime currentBar = iTime(_Symbol, _Period, 0);
+   if(currentBar <= 0) currentBar = TimeCurrent();
+
+   if(type == POSITION_TYPE_BUY)
+      return (lastBuyBarTime != currentBar);
+   else
+      return (lastSellBarTime != currentBar);
 }
 
 //+------------------------------------------------------------------+
@@ -627,38 +665,80 @@ double NextLotRecovery(ENUM_POSITION_TYPE type)
 //+------------------------------------------------------------------+
 void PlaceFirstOrders()
 {
+   if(!CanOpenTrade()) return;
+
+   bool canBuyBar  = CanOpenOnThisBar(POSITION_TYPE_BUY);
+   bool canSellBar = CanOpenOnThisBar(POSITION_TYPE_SELL);
+   if(!canBuyBar && !canSellBar) return;
+
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
 
    MARKET_MODE mode = GetMarketMode();
+   bool placedAny = false;
 
    if(mode == MODE_SIDEWAY)
    {
       double buyLimit  = bid - FirstLimitDistance * _Point;
       double sellLimit = ask + FirstLimitDistance * _Point;
 
-      if(!trade.BuyLimit(NormalizeLot(MinLot), buyLimit, _Symbol,
-                         GetSlPrice(true, buyLimit), GetTpPrice(true, buyLimit)))
-         Print("BuyLimit failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      if(canBuyBar)
+      {
+         if(trade.BuyLimit(NormalizeLot(MinLot), buyLimit, _Symbol,
+                           GetSlPrice(true, buyLimit), GetTpPrice(true, buyLimit)))
+         {
+            MarkOrderPlaced(POSITION_TYPE_BUY);
+            placedAny = true;
+         }
+         else
+            Print("BuyLimit failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      }
 
-      if(!trade.SellLimit(NormalizeLot(MinLot), sellLimit, _Symbol,
-                          GetSlPrice(false, sellLimit), GetTpPrice(false, sellLimit)))
-         Print("SellLimit failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      if(canSellBar)
+      {
+         if(trade.SellLimit(NormalizeLot(MinLot), sellLimit, _Symbol,
+                            GetSlPrice(false, sellLimit), GetTpPrice(false, sellLimit)))
+         {
+            MarkOrderPlaced(POSITION_TYPE_SELL);
+            placedAny = true;
+         }
+         else
+            Print("SellLimit failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      }
    }
    else if(mode == MODE_TREND_UP)
    {
       double buyStop = ask + FirstLimitDistance * _Point;
-      if(!trade.BuyStop(NormalizeLot(MinLot), buyStop, _Symbol,
-                        GetSlPrice(true, buyStop), GetTpPrice(true, buyStop)))
-         Print("BuyStop failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      if(canBuyBar)
+      {
+         if(trade.BuyStop(NormalizeLot(MinLot), buyStop, _Symbol,
+                          GetSlPrice(true, buyStop), GetTpPrice(true, buyStop)))
+         {
+            MarkOrderPlaced(POSITION_TYPE_BUY);
+            placedAny = true;
+         }
+         else
+            Print("BuyStop failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      }
    }
    else if(mode == MODE_TREND_DOWN)
    {
       double sellStop = bid - FirstLimitDistance * _Point;
-      if(!trade.SellStop(NormalizeLot(MinLot), sellStop, _Symbol,
-                         GetSlPrice(false, sellStop), GetTpPrice(false, sellStop)))
-         Print("SellStop failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      if(canSellBar)
+      {
+         if(trade.SellStop(NormalizeLot(MinLot), sellStop, _Symbol,
+                           GetSlPrice(false, sellStop), GetTpPrice(false, sellStop)))
+         {
+            MarkOrderPlaced(POSITION_TYPE_SELL);
+            placedAny = true;
+         }
+         else
+            Print("SellStop failed err=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      }
    }
+
+   if(placedAny)
+      LastTradeTickCount = GetTickCount64();
 }
 
 //+------------------------------------------------------------------+
@@ -892,13 +972,14 @@ void OnTick()
          if(bid >= lastPrice + gridStep * _Point)
          {
             double lot = NextLotNormal(POSITION_TYPE_BUY);
-            if(CanOpenTrade())
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_BUY))
             {
                double sl = GetSlPrice(true, bid);
                double tp = GetTpPrice(true, bid);
                // [FIX #5] Error handling
                if(trade.Buy(lot, _Symbol, 0, sl, tp))
                {
+                  MarkOrderPlaced(POSITION_TYPE_BUY);  // [FIX v3.21]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
@@ -918,13 +999,14 @@ void OnTick()
          if(distance >= gridStep && priceDirect < 0)
          {
             double lot = NextLotNormal(POSITION_TYPE_BUY);
-            if(CanOpenTrade())
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_BUY))
             {
                double sl = GetSlPrice(true, bid);
                double tp = GetTpPrice(true, bid);
                if(trade.Buy(lot, _Symbol, 0, sl, tp))
                {
                   RecoveryBuyTriggered = true;
+                  MarkOrderPlaced(POSITION_TYPE_BUY);  // [FIX v3.21]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
@@ -944,12 +1026,13 @@ void OnTick()
          if(distance >= gridStep && priceDirect < 0)
          {
             double lot = NextLotRecovery(POSITION_TYPE_BUY);
-            if(CanOpenTrade())
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_BUY))
             {
                double sl = GetSlPrice(true, bid);
                double tp = GetTpPrice(true, bid);
                if(trade.Buy(lot, _Symbol, 0, sl, tp))
                {
+                  MarkOrderPlaced(POSITION_TYPE_BUY);  // [FIX v3.21]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
@@ -973,12 +1056,13 @@ void OnTick()
          if(bid <= lastPrice - gridStep * _Point)
          {
             double lot = NextLotNormal(POSITION_TYPE_SELL);
-            if(CanOpenTrade())
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL))
             {
                double sl = GetSlPrice(false, bid);
                double tp = GetTpPrice(false, bid);
                if(trade.Sell(lot, _Symbol, 0, sl, tp))
                {
+                  MarkOrderPlaced(POSITION_TYPE_SELL);  // [FIX v3.21]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
@@ -998,13 +1082,14 @@ void OnTick()
          if(distance >= gridStep && priceDirect > 0)
          {
             double lot = NextLotNormal(POSITION_TYPE_SELL);
-            if(CanOpenTrade())
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL))
             {
                double sl = GetSlPrice(false, bid);
                double tp = GetTpPrice(false, bid);
                if(trade.Sell(lot, _Symbol, 0, sl, tp))
                {
                   RecoverySellTriggered = true;
+                  MarkOrderPlaced(POSITION_TYPE_SELL);  // [FIX v3.21]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
@@ -1024,12 +1109,13 @@ void OnTick()
          if(distance >= gridStep && priceDirect > 0)
          {
             double lot = NextLotRecovery(POSITION_TYPE_SELL);
-            if(CanOpenTrade())
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL))
             {
                double sl = GetSlPrice(false, bid);
                double tp = GetTpPrice(false, bid);
                if(trade.Sell(lot, _Symbol, 0, sl, tp))
                {
+                  MarkOrderPlaced(POSITION_TYPE_SELL);  // [FIX v3.21]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
