@@ -440,6 +440,42 @@ bool CanOpenOnThisBar(ENUM_POSITION_TYPE type)
       return (lastSellBarTime != currentBar);
 }
 
+// [FIX v3.22] Anti-duplicate fingerprint guard by (Type + Price + Time)
+bool IsFingerprintSafe(ENUM_ORDER_TYPE type, double price)
+{
+   if(!UseFingerprintFilter) return true;
+
+   datetime now = TimeCurrent();
+   int elapsed = (int)(now - lastPlacedFingerprintTime);
+
+   // Check if we are within the time blockage window
+   if(elapsed < FingerprintWindowSeconds)
+   {
+      // If the pending/market order type matches the previous one within this window
+      if(type == lastPlacedFingerprintType)
+      {
+         // And the price distance is within the block buffer
+         double pDiff = MathAbs(price - lastPlacedFingerprintPrice) / _Point;
+         if(pDiff <= FingerprintPriceBufferPts)
+         {
+            Print("🛡️ Duplicate fingerprint blocked: Type=", EnumToString(type), 
+                  " Price=", DoubleToString(price, _Digits), " (Matches within ", 
+                  elapsed, "s, distance=", DoubleToString(pDiff, 1), " pts)");
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+// [FIX v3.22] Register order parameters upon successful placement
+void RegisterFingerprint(ENUM_ORDER_TYPE type, double price)
+{
+   lastPlacedFingerprintTime  = TimeCurrent();
+   lastPlacedFingerprintType  = type;
+   lastPlacedFingerprintPrice = price;
+}
+
 //+------------------------------------------------------------------+
 //| POSITION SUMMARY                                                 |
 //+------------------------------------------------------------------+
@@ -1056,13 +1092,14 @@ void OnTick()
          if(bid <= lastPrice - gridStep * _Point)
          {
             double lot = NextLotNormal(POSITION_TYPE_SELL);
-            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL))
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL) && IsFingerprintSafe(ORDER_TYPE_SELL, bid))
             {
                double sl = GetSlPrice(false, bid);
                double tp = GetTpPrice(false, bid);
                if(trade.Sell(lot, _Symbol, 0, sl, tp))
                {
                   MarkOrderPlaced(POSITION_TYPE_SELL);  // [FIX v3.21]
+                  RegisterFingerprint(ORDER_TYPE_SELL, bid); // [FIX v3.22]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
@@ -1082,7 +1119,7 @@ void OnTick()
          if(distance >= gridStep && priceDirect > 0)
          {
             double lot = NextLotNormal(POSITION_TYPE_SELL);
-            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL))
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL) && IsFingerprintSafe(ORDER_TYPE_SELL, bid))
             {
                double sl = GetSlPrice(false, bid);
                double tp = GetTpPrice(false, bid);
@@ -1090,6 +1127,7 @@ void OnTick()
                {
                   RecoverySellTriggered = true;
                   MarkOrderPlaced(POSITION_TYPE_SELL);  // [FIX v3.21]
+                  RegisterFingerprint(ORDER_TYPE_SELL, bid); // [FIX v3.22]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
@@ -1109,13 +1147,14 @@ void OnTick()
          if(distance >= gridStep && priceDirect > 0)
          {
             double lot = NextLotRecovery(POSITION_TYPE_SELL);
-            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL))
+            if(CanOpenTrade() && CanOpenOnThisBar(POSITION_TYPE_SELL) && IsFingerprintSafe(ORDER_TYPE_SELL, bid))
             {
                double sl = GetSlPrice(false, bid);
                double tp = GetTpPrice(false, bid);
                if(trade.Sell(lot, _Symbol, 0, sl, tp))
                {
                   MarkOrderPlaced(POSITION_TYPE_SELL);  // [FIX v3.21]
+                  RegisterFingerprint(ORDER_TYPE_SELL, bid); // [FIX v3.22]
                   if(logFileHandleEvent != INVALID_HANDLE)
                      FileWrite(logFileHandleEvent, _Symbol,
                                TimeToString(now, TIME_DATE | TIME_MINUTES),
